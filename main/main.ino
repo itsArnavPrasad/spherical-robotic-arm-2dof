@@ -69,10 +69,42 @@ float phiCurrent   = PHI_MIN_DEG;
 float thetaTarget  = 90.0;
 float phiTarget    = 45.0;
 
+enum MissionId {
+  MISSION_SAHARA = 1,
+  MISSION_ALIEN  = 2
+};
+
+enum GameState {
+  STATE_LAUNCHER,
+  STATE_STORY,
+  STATE_PLAYING,
+  STATE_SUCCESS
+};
+
+GameState gameState = STATE_LAUNCHER;
+MissionId currentMission = MISSION_SAHARA;
+
+unsigned long stateSince = 0;
+unsigned long launcherStepSince = 0;
+int launcherNumber = 1;
+
+const unsigned long LAUNCHER_DURATION_MS = 2500;
+const unsigned long LAUNCHER_STEP_MS     = 85;
+const unsigned long STORY_DURATION_MS    = 3200;
+const unsigned long SUCCESS_DURATION_MS  = 2200;
+
 // ---- On-target hold logic -----------------------------------
 unsigned long onTargetSince = 0;
 bool wasOnTarget = false;
-const unsigned long HOLD_MS = 2000;
+const unsigned long HOLD_MS = 5000;
+
+const float M1_THETA = 70.0;
+const float M1_PHI   = 25.0;
+const float M2_THETA = 54.74;
+const float M2_PHI   = 50.19;
+const float M2_X     = 7.5;
+const float M2_Y     = 9.0;
+const float M2_Z     = 7.794;
 
 // ---- Display rate limiting ----------------------------------
 float thetaLastDisplayed = -999.0;
@@ -80,11 +112,15 @@ float phiLastDisplayed   = -999.0;
 
 // ---- Prototypes ---------------------------------------------
 void  softCalibrate();
-void  generateNewTarget();
+void  startMissionLauncher();
+void  beginMission(MissionId mission);
+void  drawLauncherScreen();
+void  drawStoryScreen();
+void  drawMissionScreen(float error, bool onTarget);
+void  drawSuccessScreen();
 float angularDiff(float a, float b);
 void  setLED(int r, int g, int b);
 void  updateLED(float error);
-void  updateDisplay(float error, bool onTarget);
 float smoothedAngle(int samples[], int numSamples, float rangeDeg);
 
 // ============================================================
@@ -119,7 +155,7 @@ void setup() {
   softCalibrate();
 
   randomSeed(analogRead(A2));
-  generateNewTarget();
+  startMissionLauncher();
 
   Serial.println(F("System ready."));
 }
@@ -161,29 +197,62 @@ void loop() {
 
   bool onTarget = (totalError <= 8.0);
 
-  if (onTarget) {
-    if (!wasOnTarget) {
-      onTargetSince = millis();
-      wasOnTarget   = true;
-    } else if (millis() - onTargetSince >= HOLD_MS) {
-      generateNewTarget();
-      wasOnTarget = false;
-    }
-  } else {
-    wasOnTarget = false;
-  }
-
-  updateLED(totalError);
-
+  unsigned long now = millis();
   static unsigned long lastDisplay = 0;
   bool changed = (abs(thetaCurrent - thetaLastDisplayed) > 0.3 ||
                   abs(phiCurrent   - phiLastDisplayed)   > 0.3);
 
-  if (changed && millis() - lastDisplay > 150) {
-    updateDisplay(totalError, onTarget);
-    thetaLastDisplayed = thetaCurrent;
-    phiLastDisplayed   = phiCurrent;
-    lastDisplay = millis();
+  if (gameState == STATE_LAUNCHER) {
+    if (now - launcherStepSince >= LAUNCHER_STEP_MS) {
+      launcherNumber++;
+      if (launcherNumber > 20) launcherNumber = 1;
+      launcherStepSince = now;
+      drawLauncherScreen();
+    }
+
+    if (now - stateSince >= LAUNCHER_DURATION_MS) {
+      MissionId selected = (random(0, 2) == 0) ? MISSION_SAHARA : MISSION_ALIEN;
+      beginMission(selected);
+    }
+    setLED(0, 0, 255);
+  }
+  else if (gameState == STATE_STORY) {
+    drawStoryScreen();
+    setLED(0, 0, 255);
+    if (now - stateSince >= STORY_DURATION_MS) {
+      gameState = STATE_PLAYING;
+      stateSince = now;
+      wasOnTarget = false;
+    }
+  }
+  else if (gameState == STATE_PLAYING) {
+    if (onTarget) {
+      if (!wasOnTarget) {
+        onTargetSince = now;
+        wasOnTarget   = true;
+      } else if (now - onTargetSince >= HOLD_MS) {
+        gameState = STATE_SUCCESS;
+        stateSince = now;
+        wasOnTarget = false;
+      }
+    } else {
+      wasOnTarget = false;
+    }
+
+    updateLED(totalError);
+    if (changed && now - lastDisplay > 150) {
+      drawMissionScreen(totalError, onTarget);
+      thetaLastDisplayed = thetaCurrent;
+      phiLastDisplayed   = phiCurrent;
+      lastDisplay = now;
+    }
+  }
+  else if (gameState == STATE_SUCCESS) {
+    drawSuccessScreen();
+    setLED(0, 255, 0);
+    if (now - stateSince >= SUCCESS_DURATION_MS) {
+      startMissionLauncher();
+    }
   }
 
   static unsigned long lastSerial = 0;
@@ -192,7 +261,9 @@ void loop() {
     Serial.print(F(" ph="));       Serial.print(phiCurrent, 1);
     Serial.print(F(" | Tgt th=")); Serial.print(thetaTarget, 1);
     Serial.print(F(" ph="));       Serial.print(phiTarget, 1);
-    Serial.print(F(" | Err="));    Serial.println(totalError, 1);
+    Serial.print(F(" | Err="));    Serial.print(totalError, 1);
+    Serial.print(F(" | M="));      Serial.print((int)currentMission);
+    Serial.print(F(" S="));        Serial.println((int)gameState);
     lastSerial = millis();
   }
 }
@@ -223,20 +294,126 @@ void softCalibrate() {
 }
 
 // ============================================================
-//  GENERATE NEW TARGET
+//  MISSION FLOW
 // ============================================================
-void generateNewTarget() {
-  thetaTarget = random(0, 3600) / 10.0;
-  phiTarget   = random((int)(PHI_MIN_DEG * 10),
-                        (int)(PHI_MAX_DEG * 10)) / 10.0;
+void startMissionLauncher() {
+  gameState = STATE_LAUNCHER;
+  stateSince = millis();
+  launcherStepSince = stateSince;
+  launcherNumber = 1;
+  wasOnTarget = false;
+  drawLauncherScreen();
+}
 
-  Serial.print(F("New target  theta="));
-  Serial.print(thetaTarget, 1);
-  Serial.print(F("  phi="));
-  Serial.println(phiTarget, 1);
+void beginMission(MissionId mission) {
+  currentMission = mission;
+  if (currentMission == MISSION_SAHARA) {
+    thetaTarget = M1_THETA;
+    phiTarget   = M1_PHI;
+  } else {
+    thetaTarget = M2_THETA;
+    phiTarget   = M2_PHI;
+  }
 
-  setLED(0, 0, 255);
-  delay(200);
+  Serial.print(F("Mission "));
+  Serial.print((int)currentMission);
+  Serial.print(F(" target th="));
+  Serial.print(thetaTarget, 2);
+  Serial.print(F(" ph="));
+  Serial.println(phiTarget, 2);
+
+  gameState = STATE_STORY;
+  stateSince = millis();
+  wasOnTarget = false;
+}
+
+void drawLauncherScreen() {
+  u8g2.firstPage();
+  do {
+    u8g2.setCursor(0, 12);
+    u8g2.print(F("MISSION LAUNCHER"));
+    u8g2.drawLine(0, 14, 127, 14);
+    u8g2.setCursor(0, 30);
+    u8g2.print(F("Scanning 1..20"));
+    u8g2.setCursor(0, 48);
+    u8g2.print(F("Slot #"));
+    u8g2.print(launcherNumber);
+    u8g2.setCursor(0, 62);
+    u8g2.print(F("Resolving mission..."));
+  } while (u8g2.nextPage());
+}
+
+void drawStoryScreen() {
+  u8g2.firstPage();
+  do {
+    if (currentMission == MISSION_SAHARA) {
+      u8g2.setCursor(0, 12); u8g2.print(F("M1 SAHARA RESCUE"));
+      u8g2.drawLine(0, 14, 127, 14);
+      u8g2.setCursor(0, 27); u8g2.print(F("Rover lost in storm."));
+      u8g2.setCursor(0, 39); u8g2.print(F("Lock exact coords"));
+      u8g2.setCursor(0, 51); u8g2.print(F("to deploy beacon."));
+      u8g2.setCursor(0, 63); u8g2.print(F("Hold 5s on target"));
+    } else {
+      u8g2.setCursor(0, 12); u8g2.print(F("M2 ALIEN PROBE"));
+      u8g2.drawLine(0, 14, 127, 14);
+      u8g2.setCursor(0, 27); u8g2.print(F("Cartesian clue only."));
+      u8g2.setCursor(0, 39); u8g2.print(F("Decrypt th,phi and"));
+      u8g2.setCursor(0, 51); u8g2.print(F("dial it precisely."));
+      u8g2.setCursor(0, 63); u8g2.print(F("Hold 5s on target"));
+    }
+  } while (u8g2.nextPage());
+}
+
+void drawMissionScreen(float error, bool onTarget) {
+  u8g2.firstPage();
+  do {
+    if (currentMission == MISSION_SAHARA) {
+      u8g2.setCursor(0, 12);  u8g2.print(F("M1 SAHARA RESCUE"));
+      u8g2.setCursor(0, 24);  u8g2.print(F("TGT th:"));
+      u8g2.print(thetaTarget, 0);
+      u8g2.print(F(" ph:"));
+      u8g2.print(phiTarget, 0);
+    } else {
+      u8g2.setCursor(0, 12);  u8g2.print(F("M2 ALIEN PROBE"));
+      u8g2.setCursor(0, 24);  u8g2.print(F("XYZ "));
+      u8g2.print(M2_X, 1); u8g2.print(F(","));
+      u8g2.print(M2_Y, 1); u8g2.print(F(","));
+      u8g2.print(M2_Z, 1);
+    }
+
+    u8g2.setCursor(0, 36);
+    u8g2.print(F("CUR th:"));
+    u8g2.print(thetaCurrent, 0);
+    u8g2.print(F(" ph:"));
+    u8g2.print(phiCurrent, 0);
+
+    u8g2.setCursor(0, 48);
+    u8g2.print(F("ERR:"));
+    u8g2.print(error, 1);
+
+    u8g2.setCursor(72, 48);
+    if (onTarget)       u8g2.print(F("ON TGT"));
+    else if (error<=20) u8g2.print(F("CLOSE"));
+    else                u8g2.print(F("MOVE"));
+
+    int barWidth = (int)constrain(map((long)error, 0, 50, 127, 0), 0, 127);
+    u8g2.drawBox(0, 56, barWidth, 7);
+  } while (u8g2.nextPage());
+}
+
+void drawSuccessScreen() {
+  u8g2.firstPage();
+  do {
+    if (currentMission == MISSION_SAHARA) {
+      u8g2.setCursor(0, 20); u8g2.print(F("Beacon deployed."));
+      u8g2.setCursor(0, 36); u8g2.print(F("Patrick is saved."));
+      u8g2.setCursor(0, 56); u8g2.print(F("Returning launcher"));
+    } else {
+      u8g2.setCursor(0, 20); u8g2.print(F("Probe deployed."));
+      u8g2.setCursor(0, 36); u8g2.print(F("Alien signal acq."));
+      u8g2.setCursor(0, 56); u8g2.print(F("Returning launcher"));
+    }
+  } while (u8g2.nextPage());
 }
 
 // ============================================================
@@ -270,41 +447,4 @@ void updateLED(float error) {
   if      (error > 20.0) setLED(255, 0,   0);
   else if (error > 8.0)  setLED(255, 100, 0);
   else                   setLED(0,   255, 0);
-}
-
-// ============================================================
-//  OLED DISPLAY
-// ============================================================
-void updateDisplay(float error, bool onTarget) {
-  u8g2.firstPage();
-  do {
-    u8g2.setCursor(0, 12);
-    u8g2.print(F("SPHERICAL COORDS"));
-    u8g2.drawLine(0, 14, 127, 14);
-
-    u8g2.setCursor(0, 27);
-    u8g2.print(F("TGT th:"));
-    u8g2.print(thetaTarget, 0);
-    u8g2.print(F(" ph:"));
-    u8g2.print(phiTarget, 0);
-
-    u8g2.setCursor(0, 39);
-    u8g2.print(F("CUR th:"));
-    u8g2.print(thetaCurrent, 0);
-    u8g2.print(F(" ph:"));
-    u8g2.print(phiCurrent, 0);
-
-    u8g2.setCursor(0, 51);
-    u8g2.print(F("ERR:"));
-    u8g2.print(error, 1);
-
-    u8g2.setCursor(70, 51);
-    if (onTarget)       u8g2.print(F("ON TGT"));
-    else if (error<=20) u8g2.print(F("CLOSE"));
-    else                u8g2.print(F("MOVE"));
-
-    int barWidth = (int)constrain(map((long)error, 0, 50, 127, 0), 0, 127);
-    u8g2.drawBox(0, 56, barWidth, 7);
-
-  } while (u8g2.nextPage());
 }
