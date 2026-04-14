@@ -83,14 +83,15 @@ enum GameState {
 
 GameState gameState = STATE_LAUNCHER;
 MissionId currentMission = MISSION_SAHARA;
+MissionId nextMissionToLaunch = MISSION_SAHARA;
 
 unsigned long stateSince = 0;
 unsigned long launcherStepSince = 0;
 int launcherNumber = 1;
 
-const unsigned long LAUNCHER_DURATION_MS = 2500;
+const unsigned long LAUNCHER_DURATION_MS = 3800;
 const unsigned long LAUNCHER_STEP_MS     = 85;
-const unsigned long STORY_DURATION_MS    = 3200;
+const unsigned long STORY_DURATION_MS    = 5000;
 const unsigned long SUCCESS_DURATION_MS  = 2200;
 
 // ---- On-target hold logic -----------------------------------
@@ -211,7 +212,10 @@ void loop() {
     }
 
     if (now - stateSince >= LAUNCHER_DURATION_MS) {
-      MissionId selected = (random(0, 2) == 0) ? MISSION_SAHARA : MISSION_ALIEN;
+      MissionId selected = nextMissionToLaunch;
+      nextMissionToLaunch = (nextMissionToLaunch == MISSION_SAHARA)
+                            ? MISSION_ALIEN
+                            : MISSION_SAHARA;
       beginMission(selected);
     }
     setLED(0, 0, 255);
