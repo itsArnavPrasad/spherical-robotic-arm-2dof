@@ -86,6 +86,7 @@ void  setLED(int r, int g, int b);
 void  updateLED(float error);
 void  updateDisplay(float error, bool onTarget);
 float smoothedAngle(int samples[], int numSamples, float rangeDeg);
+void  showSplashScreen();
 
 // ============================================================
 //  SETUP
@@ -107,6 +108,7 @@ void setup() {
   stepperPhi.setAcceleration(200.0);
 
   u8g2.begin();
+  showSplashScreen();
   u8g2.setFont(u8g2_font_6x12_tr);
 
   // Pre-fill both sample buffers at boot
@@ -122,6 +124,51 @@ void setup() {
   generateNewTarget();
 
   Serial.println(F("System ready."));
+}
+
+// ============================================================
+//  STARTUP SPLASH
+// ============================================================
+void showSplashScreen() {
+  const unsigned long splashStart = millis();
+
+  while (millis() - splashStart < 10000UL) {
+    u8g2.firstPage();
+    do {
+      // Top-left: small partial sphere (clean outline)
+      u8g2.drawCircle(-2, -2, 12, U8G2_DRAW_ALL);
+
+      // Top-right: larger sphere with a thin ring (Saturn-like)
+      u8g2.drawCircle(124, 4, 14, U8G2_DRAW_ALL);
+      u8g2.drawEllipse(124, 4, 20, 6, U8G2_DRAW_ALL);
+
+      // Bottom-left: textured medium sphere (dots + subtle line)
+      u8g2.drawCircle(6, 58, 12, U8G2_DRAW_ALL);
+      u8g2.drawPixel(2, 54);
+      u8g2.drawPixel(8, 52);
+      u8g2.drawPixel(12, 58);
+      u8g2.drawPixel(5, 62);
+      u8g2.drawLine(0, 58, 14, 58);
+
+      // Bottom-right: smallest minimal sphere
+      u8g2.drawCircle(123, 59, 7, U8G2_DRAW_ALL);
+
+      // Center lockup: phrase preserved as "Welcome To Rotora"
+      // in a balanced two-line composition for readability.
+      u8g2.setFont(u8g2_font_logisoso20_tf);
+      const char* line1 = "Welcome";
+      const char* line2 = "To Rotora";
+      int w1 = u8g2.getStrWidth(line1);
+      int w2 = u8g2.getStrWidth(line2);
+      int totalH = 26;
+      int yStart = (64 - totalH) / 2 + 16;
+
+      u8g2.drawStr((128 - w1) / 2, yStart, line1);
+      u8g2.drawStr((128 - w2) / 2, yStart + 14, line2);
+    } while (u8g2.nextPage());
+
+    delay(30);
+  }
 }
 
 // ============================================================
