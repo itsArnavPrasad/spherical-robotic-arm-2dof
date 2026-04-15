@@ -10,6 +10,10 @@
 //  FIX 1: STEPS_PER_DEG_PHI corrected to (STEPS_PER_REV/2) / PHI_RANGE_DEG
 //  FIX 2: Both theta and phi use 16-sample buffer + 3° deadband
 //         to suppress ±2° potentiometer noise at rest.
+//  FIX 3: STATE_STORY and STATE_SUCCESS screens now drawn only ONCE
+//         on state entry (guarded by now - stateSince < 100ms)
+//         instead of every loop iteration, so AccelStepper.run()
+//         is no longer starved of CPU time by I2C display blocking.
 // ============================================================
 
 #include <AccelStepper.h>
@@ -189,6 +193,7 @@ void loop() {
   stepperTheta.moveTo(thetaSteps);
   stepperPhi.moveTo  (phiSteps);
 
+  // ---- Motors run() must be called as often as possible ----
   stepperTheta.run();
   stepperPhi.run();
 
@@ -203,7 +208,16 @@ void loop() {
   bool changed = (abs(thetaCurrent - thetaLastDisplayed) > 0.3 ||
                   abs(phiCurrent   - phiLastDisplayed)   > 0.3);
 
+  // ============================================================
+  //  STATE MACHINE
+  //  FIX: STATE_STORY and STATE_SUCCESS no longer call their
+  //  draw functions every loop iteration. They draw ONCE on
+  //  state entry (now - stateSince < 100) only. This prevents
+  //  I2C display transactions from blocking AccelStepper.run().
+  // ============================================================
+
   if (gameState == STATE_LAUNCHER) {
+    // Launcher number animation — already gated to every 85ms, fine
     if (now - launcherStepSince >= LAUNCHER_STEP_MS) {
       launcherNumber++;
       if (launcherNumber > 20) launcherNumber = 1;
@@ -221,10 +235,13 @@ void loop() {
     setLED(0, 0, 255);
   }
   else if (gameState == STATE_STORY) {
-    drawStoryScreen();
+    // FIX: Draw story screen only once when first entering this state
+    if (now - stateSince < 100) {
+      drawStoryScreen();
+    }
     setLED(0, 0, 255);
     if (now - stateSince >= STORY_DURATION_MS) {
-      gameState = STATE_PLAYING;
+      gameState  = STATE_PLAYING;
       stateSince = now;
       wasOnTarget = false;
     }
@@ -235,7 +252,7 @@ void loop() {
         onTargetSince = now;
         wasOnTarget   = true;
       } else if (now - onTargetSince >= HOLD_MS) {
-        gameState = STATE_SUCCESS;
+        gameState  = STATE_SUCCESS;
         stateSince = now;
         wasOnTarget = false;
       }
@@ -244,6 +261,8 @@ void loop() {
     }
 
     updateLED(totalError);
+
+    // Display already correctly rate-limited — unchanged
     if (changed && now - lastDisplay > 150) {
       drawMissionScreen(totalError, onTarget);
       thetaLastDisplayed = thetaCurrent;
@@ -252,15 +271,19 @@ void loop() {
     }
   }
   else if (gameState == STATE_SUCCESS) {
-    drawSuccessScreen();
+    // FIX: Draw success screen only once when first entering this state
+    if (now - stateSince < 100) {
+      drawSuccessScreen();
+    }
     setLED(0, 255, 0);
     if (now - stateSince >= SUCCESS_DURATION_MS) {
       startMissionLauncher();
     }
   }
 
+  // Serial telemetry — rate limited, no impact on motors
   static unsigned long lastSerial = 0;
-  if (millis() - lastSerial > 500) {
+  if (now - lastSerial > 500) {
     Serial.print(F("Cur th="));    Serial.print(thetaCurrent, 1);
     Serial.print(F(" ph="));       Serial.print(phiCurrent, 1);
     Serial.print(F(" | Tgt th=")); Serial.print(thetaTarget, 1);
@@ -268,7 +291,7 @@ void loop() {
     Serial.print(F(" | Err="));    Serial.print(totalError, 1);
     Serial.print(F(" | M="));      Serial.print((int)currentMission);
     Serial.print(F(" S="));        Serial.println((int)gameState);
-    lastSerial = millis();
+    lastSerial = now;
   }
 }
 
@@ -301,11 +324,11 @@ void softCalibrate() {
 //  MISSION FLOW
 // ============================================================
 void startMissionLauncher() {
-  gameState = STATE_LAUNCHER;
-  stateSince = millis();
+  gameState         = STATE_LAUNCHER;
+  stateSince        = millis();
   launcherStepSince = stateSince;
-  launcherNumber = 1;
-  wasOnTarget = false;
+  launcherNumber    = 1;
+  wasOnTarget       = false;
   drawLauncherScreen();
 }
 
@@ -326,7 +349,7 @@ void beginMission(MissionId mission) {
   Serial.print(F(" ph="));
   Serial.println(phiTarget, 2);
 
-  gameState = STATE_STORY;
+  gameState  = STATE_STORY;
   stateSince = millis();
   wasOnTarget = false;
 }
