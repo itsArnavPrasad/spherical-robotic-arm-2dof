@@ -10,10 +10,16 @@
 //  FIX 1: STEPS_PER_DEG_PHI corrected to (STEPS_PER_REV/2) / PHI_RANGE_DEG
 //  FIX 2: Both theta and phi use 16-sample buffer + 3° deadband
 //         to suppress ±2° potentiometer noise at rest.
-//  FIX 3: STATE_STORY and STATE_SUCCESS screens now drawn only ONCE
-//         on state entry (guarded by now - stateSince < 100ms)
-//         instead of every loop iteration, so AccelStepper.run()
-//         is no longer starved of CPU time by I2C display blocking.
+//  FIX 3: STATE_STORY / STATE_SUCCESS drawn once on entry only.
+//  FIX 4: run() called TWICE per loop (before AND after state machine)
+//         so any latency from display or serial never delays the next pulse.
+//  FIX 5: Display refresh slowed to 300ms (was 150ms) during playing.
+//  FIX 6: LED state cached — analogWrite only fires when colour changes,
+//         not every single loop iteration.
+//  FIX 7: setLED(0,0,255) in LAUNCHER/STORY removed from hot loop;
+//         it is called once on state entry instead.
+//  FIX 8: Serial telemetry completely disabled during STATE_PLAYING
+//         so UART tx bytes never stall the loop.
 // ============================================================
 
 #include <AccelStepper.h>
@@ -55,7 +61,6 @@ const float PHI_MIN_DEG = 0.0;
 const float PHI_MAX_DEG = 180.0;
 
 // ---- Pot smoothing ------------------------------------------
-// Both axes use 16 samples to average out noisy pot readings
 const int NUM_SAMPLES = 16;
 int thetaSamples[NUM_SAMPLES];
 int phiSamples[NUM_SAMPLES];
@@ -63,7 +68,6 @@ int thetaSampleIndex = 0;
 int phiSampleIndex   = 0;
 
 // ---- Deadband -----------------------------------------------
-// Both axes use 3.0° deadband to suppress ±2° pot noise at rest
 const float THETA_DEADBAND = 3.0;
 const float PHI_DEADBAND   = 3.0;
 
@@ -85,11 +89,11 @@ enum GameState {
   STATE_SUCCESS
 };
 
-GameState gameState = STATE_LAUNCHER;
-MissionId currentMission = MISSION_SAHARA;
+GameState gameState           = STATE_LAUNCHER;
+MissionId currentMission      = MISSION_SAHARA;
 MissionId nextMissionToLaunch = MISSION_SAHARA;
 
-unsigned long stateSince = 0;
+unsigned long stateSince      = 0;
 unsigned long launcherStepSince = 0;
 int launcherNumber = 1;
 
@@ -103,6 +107,7 @@ unsigned long onTargetSince = 0;
 bool wasOnTarget = false;
 const unsigned long HOLD_MS = 5000;
 
+// ---- Mission targets ----------------------------------------
 const float M1_THETA = 70.0;
 const float M1_PHI   = 25.0;
 const float M2_THETA = 54.74;
@@ -114,6 +119,10 @@ const float M2_Z     = 7.794;
 // ---- Display rate limiting ----------------------------------
 float thetaLastDisplayed = -999.0;
 float phiLastDisplayed   = -999.0;
+
+// ---- LED cache (FIX 6) --------------------------------------
+// Track last written RGB so analogWrite is only called on change
+int ledR = -1, ledG = -1, ledB = -1;
 
 // ---- Prototypes ---------------------------------------------
 void  softCalibrate();
@@ -150,7 +159,6 @@ void setup() {
   u8g2.begin();
   u8g2.setFont(u8g2_font_6x12_tr);
 
-  // Pre-fill both sample buffers at boot
   for (int i = 0; i < NUM_SAMPLES; i++) {
     thetaSamples[i] = analogRead(POT_THETA);
     phiSamples[i]   = analogRead(POT_PHI);
@@ -158,7 +166,6 @@ void setup() {
   }
 
   softCalibrate();
-
   randomSeed(analogRead(A2));
   startMissionLauncher();
 
@@ -170,7 +177,9 @@ void setup() {
 // ============================================================
 void loop() {
 
-  // Update rolling buffers independently
+  // ----------------------------------------------------------
+  // 1. READ POTS & UPDATE POSITION
+  // ----------------------------------------------------------
   thetaSamples[thetaSampleIndex] = analogRead(POT_THETA);
   thetaSampleIndex = (thetaSampleIndex + 1) % NUM_SAMPLES;
 
@@ -191,87 +200,93 @@ void loop() {
                                0L, (long)(STEPS_PER_REV / 2.0));
 
   stepperTheta.moveTo(thetaSteps);
-  stepperPhi.moveTo  (phiSteps);
+  stepperPhi.moveTo(phiSteps);
 
-  // ---- Motors run() must be called as often as possible ----
+  // ----------------------------------------------------------
+  // 2. FIRST run() — before any other work
+  // ----------------------------------------------------------
   stepperTheta.run();
   stepperPhi.run();
 
-  float errorTheta = angularDiff(thetaCurrent, thetaTarget);
-  float errorPhi   = abs(phiCurrent - phiTarget);
-  float totalError = sqrt(errorTheta * errorTheta + errorPhi * errorPhi);
-
-  bool onTarget = (totalError <= 8.0);
-
+  // ----------------------------------------------------------
+  // 3. ERROR + ON-TARGET (only computed if PLAYING)
+  // ----------------------------------------------------------
   unsigned long now = millis();
-  static unsigned long lastDisplay = 0;
-  bool changed = (abs(thetaCurrent - thetaLastDisplayed) > 0.3 ||
-                  abs(phiCurrent   - phiLastDisplayed)   > 0.3);
+  float totalError = 0.0;
+  bool  onTarget   = false;
 
-  // ============================================================
-  //  STATE MACHINE
-  //  FIX: STATE_STORY and STATE_SUCCESS no longer call their
-  //  draw functions every loop iteration. They draw ONCE on
-  //  state entry (now - stateSince < 100) only. This prevents
-  //  I2C display transactions from blocking AccelStepper.run().
-  // ============================================================
+  if (gameState == STATE_PLAYING) {
+    float errorTheta = angularDiff(thetaCurrent, thetaTarget);
+    float errorPhi   = abs(phiCurrent - phiTarget);
+    totalError = sqrt(errorTheta * errorTheta + errorPhi * errorPhi);
+    onTarget   = (totalError <= 8.0);
+  }
+
+  // ----------------------------------------------------------
+  // 4. STATE MACHINE  (no display blocking inside PLAYING)
+  // ----------------------------------------------------------
 
   if (gameState == STATE_LAUNCHER) {
-    // Launcher number animation — already gated to every 85ms, fine
     if (now - launcherStepSince >= LAUNCHER_STEP_MS) {
       launcherNumber++;
       if (launcherNumber > 20) launcherNumber = 1;
       launcherStepSince = now;
-      drawLauncherScreen();
+      drawLauncherScreen();           // ~20-50ms I2C — acceptable at 85ms gate
     }
-
     if (now - stateSince >= LAUNCHER_DURATION_MS) {
       MissionId selected = nextMissionToLaunch;
       nextMissionToLaunch = (nextMissionToLaunch == MISSION_SAHARA)
-                            ? MISSION_ALIEN
-                            : MISSION_SAHARA;
-      beginMission(selected);
+                            ? MISSION_ALIEN : MISSION_SAHARA;
+      beginMission(selected);         // sets STATE_STORY, draws nothing yet
     }
-    setLED(0, 0, 255);
   }
+
   else if (gameState == STATE_STORY) {
-    // FIX: Draw story screen only once when first entering this state
+    // Draw exactly once on entry — I2C write is fine here, motors idle
     if (now - stateSince < 100) {
       drawStoryScreen();
     }
-    setLED(0, 0, 255);
     if (now - stateSince >= STORY_DURATION_MS) {
-      gameState  = STATE_PLAYING;
-      stateSince = now;
+      gameState   = STATE_PLAYING;
+      stateSince  = now;
       wasOnTarget = false;
+      setLED(255, 0, 0);              // reset LED to red on mission start
     }
   }
+
   else if (gameState == STATE_PLAYING) {
+    // ---- On-target hold ----
     if (onTarget) {
       if (!wasOnTarget) {
         onTargetSince = now;
         wasOnTarget   = true;
       } else if (now - onTargetSince >= HOLD_MS) {
-        gameState  = STATE_SUCCESS;
-        stateSince = now;
+        gameState   = STATE_SUCCESS;
+        stateSince  = now;
         wasOnTarget = false;
       }
     } else {
       wasOnTarget = false;
     }
 
+    // ---- LED (cached — no analogWrite unless colour changed) ----
     updateLED(totalError);
 
-    // Display already correctly rate-limited — unchanged
-    if (changed && now - lastDisplay > 150) {
+    // ---- Display — rate limited to 300ms, only when position changed ----
+    static unsigned long lastDisplay = 0;
+    bool changed = (abs(thetaCurrent - thetaLastDisplayed) > 0.5 ||
+                    abs(phiCurrent   - phiLastDisplayed)   > 0.5);
+
+    if (changed && (now - lastDisplay) > 300) {
       drawMissionScreen(totalError, onTarget);
       thetaLastDisplayed = thetaCurrent;
       phiLastDisplayed   = phiCurrent;
       lastDisplay = now;
     }
   }
+
   else if (gameState == STATE_SUCCESS) {
-    // FIX: Draw success screen only once when first entering this state
+    // Draw exactly once on entry
     if (now - stateSince < 100) {
       drawSuccessScreen();
     }
@@ -281,17 +296,28 @@ void loop() {
     }
   }
 
-  // Serial telemetry — rate limited, no impact on motors
-  static unsigned long lastSerial = 0;
-  if (now - lastSerial > 500) {
-    Serial.print(F("Cur th="));    Serial.print(thetaCurrent, 1);
-    Serial.print(F(" ph="));       Serial.print(phiCurrent, 1);
-    Serial.print(F(" | Tgt th=")); Serial.print(thetaTarget, 1);
-    Serial.print(F(" ph="));       Serial.print(phiTarget, 1);
-    Serial.print(F(" | Err="));    Serial.print(totalError, 1);
-    Serial.print(F(" | M="));      Serial.print((int)currentMission);
-    Serial.print(F(" S="));        Serial.println((int)gameState);
-    lastSerial = now;
+  // ----------------------------------------------------------
+  // 5. SECOND run() — after state machine, catches any latency
+  //    from display I2C writes during non-playing states.
+  // ----------------------------------------------------------
+  stepperTheta.run();
+  stepperPhi.run();
+
+  // ----------------------------------------------------------
+  // 6. SERIAL — disabled during STATE_PLAYING to avoid UART stalls
+  // ----------------------------------------------------------
+  if (gameState != STATE_PLAYING) {
+    static unsigned long lastSerial = 0;
+    if (now - lastSerial > 500) {
+      Serial.print(F("Cur th="));    Serial.print(thetaCurrent, 1);
+      Serial.print(F(" ph="));       Serial.print(phiCurrent, 1);
+      Serial.print(F(" | Tgt th=")); Serial.print(thetaTarget, 1);
+      Serial.print(F(" ph="));       Serial.print(phiTarget, 1);
+      Serial.print(F(" | Err="));    Serial.print(totalError, 1);
+      Serial.print(F(" | M="));      Serial.print((int)currentMission);
+      Serial.print(F(" S="));        Serial.println((int)gameState);
+      lastSerial = now;
+    }
   }
 }
 
@@ -329,6 +355,7 @@ void startMissionLauncher() {
   launcherStepSince = stateSince;
   launcherNumber    = 1;
   wasOnTarget       = false;
+  setLED(0, 0, 255);
   drawLauncherScreen();
 }
 
@@ -349,24 +376,24 @@ void beginMission(MissionId mission) {
   Serial.print(F(" ph="));
   Serial.println(phiTarget, 2);
 
-  gameState  = STATE_STORY;
-  stateSince = millis();
+  setLED(0, 0, 255);
+  gameState   = STATE_STORY;
+  stateSince  = millis();
   wasOnTarget = false;
+  // Story screen drawn in loop on first entry
 }
 
+// ============================================================
+//  DRAW FUNCTIONS
+// ============================================================
 void drawLauncherScreen() {
   u8g2.firstPage();
   do {
-    u8g2.setCursor(0, 12);
-    u8g2.print(F("MISSION LAUNCHER"));
+    u8g2.setCursor(0, 12); u8g2.print(F("MISSION LAUNCHER"));
     u8g2.drawLine(0, 14, 127, 14);
-    u8g2.setCursor(0, 30);
-    u8g2.print(F("Scanning 1..20"));
-    u8g2.setCursor(0, 48);
-    u8g2.print(F("Slot #"));
-    u8g2.print(launcherNumber);
-    u8g2.setCursor(0, 62);
-    u8g2.print(F("Resolving mission..."));
+    u8g2.setCursor(0, 30); u8g2.print(F("Scanning 1..20"));
+    u8g2.setCursor(0, 48); u8g2.print(F("Slot #")); u8g2.print(launcherNumber);
+    u8g2.setCursor(0, 62); u8g2.print(F("Resolving mission..."));
   } while (u8g2.nextPage());
 }
 
@@ -395,33 +422,29 @@ void drawMissionScreen(float error, bool onTarget) {
   u8g2.firstPage();
   do {
     if (currentMission == MISSION_SAHARA) {
-      u8g2.setCursor(0, 12);  u8g2.print(F("M1 SAHARA RESCUE"));
-      u8g2.setCursor(0, 24);  u8g2.print(F("TGT th:"));
+      u8g2.setCursor(0, 12); u8g2.print(F("M1 SAHARA RESCUE"));
+      u8g2.setCursor(0, 24); u8g2.print(F("TGT th:"));
       u8g2.print(thetaTarget, 0);
-      u8g2.print(F(" ph:"));
-      u8g2.print(phiTarget, 0);
+      u8g2.print(F(" ph:")); u8g2.print(phiTarget, 0);
     } else {
-      u8g2.setCursor(0, 12);  u8g2.print(F("M2 ALIEN PROBE"));
-      u8g2.setCursor(0, 24);  u8g2.print(F("XYZ "));
+      u8g2.setCursor(0, 12); u8g2.print(F("M2 ALIEN PROBE"));
+      u8g2.setCursor(0, 24); u8g2.print(F("XYZ "));
       u8g2.print(M2_X, 1); u8g2.print(F(","));
       u8g2.print(M2_Y, 1); u8g2.print(F(","));
       u8g2.print(M2_Z, 1);
     }
 
     u8g2.setCursor(0, 36);
-    u8g2.print(F("CUR th:"));
-    u8g2.print(thetaCurrent, 0);
-    u8g2.print(F(" ph:"));
-    u8g2.print(phiCurrent, 0);
+    u8g2.print(F("CUR th:")); u8g2.print(thetaCurrent, 0);
+    u8g2.print(F(" ph:"));    u8g2.print(phiCurrent, 0);
 
     u8g2.setCursor(0, 48);
-    u8g2.print(F("ERR:"));
-    u8g2.print(error, 1);
+    u8g2.print(F("ERR:")); u8g2.print(error, 1);
 
     u8g2.setCursor(72, 48);
-    if (onTarget)       u8g2.print(F("ON TGT"));
-    else if (error<=20) u8g2.print(F("CLOSE"));
-    else                u8g2.print(F("MOVE"));
+    if (onTarget)        u8g2.print(F("ON TGT"));
+    else if (error <= 20) u8g2.print(F("CLOSE"));
+    else                  u8g2.print(F("MOVE"));
 
     int barWidth = (int)constrain(map((long)error, 0, 50, 127, 0), 0, 127);
     u8g2.drawBox(0, 56, barWidth, 7);
@@ -462,12 +485,14 @@ float angularDiff(float a, float b) {
 }
 
 // ============================================================
-//  LED
+//  LED — cached to avoid redundant analogWrite calls
 // ============================================================
 void setLED(int r, int g, int b) {
+  if (r == ledR && g == ledG && b == ledB) return;  // no change, skip
   analogWrite(LED_RED,   r);
   analogWrite(LED_GREEN, g);
   analogWrite(LED_BLUE,  b);
+  ledR = r; ledG = g; ledB = b;
 }
 
 void updateLED(float error) {
